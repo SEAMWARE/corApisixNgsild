@@ -42,6 +42,11 @@ local http   = require("resty.http")
 
 local plugin_name = "ngsild-pep"
 
+--
+-- Declared once in a worker: APISIX loads the plugin again when its plugins are reloaded, and LuaJIT refuses a struct
+-- declared twice - without the plugin, every request would go through undecided
+--
+if not pcall(ffi.typeof, "NgsildPepVerdict") then
 ffi.cdef[[
 typedef struct NgsildPepVerdict
 {
@@ -59,6 +64,7 @@ int ngsildPepDecide(const char* method, const char* path, const char* query, con
 int ngsildPepContentSet(const char* name, const char* text, int len);
 int ngsildPepLogInit(const char* level);
 ]]
+end
 
 local schema = { type = "object", properties = {} }
 
@@ -94,6 +100,7 @@ local verdict                                        -- one result struct per wo
 local initError                                      -- why it could not start - every request is then a 503
 local fetchAll                                       -- below
 local maxBodySize                                    -- bytes: max_body_size
+local stopped = false                                -- APISIX has unloaded this module: its timers fetch no more
 
 function _M.check_schema(conf)
   return core.schema.check(schema, conf)
@@ -168,7 +175,7 @@ end
 local fetching = false
 
 fetchAll = function(premature, f)
-  if premature or lib == nil or fetching then
+  if premature or stopped or lib == nil or fetching then
     return
   end
 
@@ -181,7 +188,8 @@ fetchAll = function(premature, f)
 end
 
 --
--- init - in each worker (and again on a reload: the C side keeps its first set, it says so and goes on)
+-- init - in each worker, and again in a new module when APISIX reloads its plugins: the C side, which is the worker's,
+-- keeps the options it has, and goes on
 --
 function _M.init()
   if lib ~= nil then
@@ -213,9 +221,13 @@ function _M.init()
 
   local errBuf = ffi.new("char[512]")
   if l.ngsildPepInit(#attr.args, argv, errBuf, 512) ~= 0 then
-    initError = "ngsild-pep: " .. ffi.string(errBuf)
-    core.log.error(initError)
-    return
+    local why = ffi.string(errBuf)
+    if why ~= "already initialised" then
+      initError = "ngsild-pep: " .. why
+      core.log.error(initError)
+      return
+    end
+    core.log.warn("ngsild-pep: the plugins are reloaded: the args stay those the worker started with")
   end
 
   lib         = l
@@ -227,6 +239,13 @@ function _M.init()
     ngx.timer.every(attr.fetch.interval or 30, fetchAll, attr.fetch)
   end
   core.log.info("ngsild-pep: fdsc.so's decision in the gateway - ", table.concat(attr.args, " "))
+end
+
+--
+-- destroy - APISIX unloads the module: a reload, whose new module has timers of its own, or the worker's end
+--
+function _M.destroy()
+  stopped = true
 end
 
 --

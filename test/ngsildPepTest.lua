@@ -56,13 +56,9 @@ end
 local w
 
 --
--- LuaJIT's FFI, with the library that the test gives
+-- The FFI is LuaJIT's, but for the library: each test loads the plugin again, as APISIX does when it reloads its plugins
 --
-local declared = false
-local ffiOnce  = setmetatable({
-  cdef = function(text) if not declared then declared = true; realFfi.cdef(text) end end,
-  load = function(path) return w.load(path) end,
-}, { __index = realFfi })
+local ffiFake = setmetatable({ load = function(path) return w.load(path) end }, { __index = realFfi })
 
 local function log(level)
   return function(...)
@@ -162,7 +158,7 @@ end
 local chunk = assert(loadfile(PLUGIN))
 
 local function plugin()
-  package.loaded["ffi"] = ffiOnce
+  package.loaded["ffi"] = ffiFake
   local m = chunk()
   package.loaded["ffi"] = realFfi
   return m
@@ -545,6 +541,27 @@ local function inUse(m)
 end
 
 --
+-- APISIX reloads its plugins: destroy, and the module anew - on a library that is initialised
+--
+test("aReload", function()
+  local web = { ["http://v/jwks"] = "{}" }
+  local f, arg, m = fetching({ jwks = "http://v/jwks" }, web)
+  m.destroy()
+  f(false, arg)
+  check(#w.urls, 0)
+
+  w.initError = "already initialised"
+  local new = started()
+  checkFind(w.log[2], "warn: ngsild-pep: the plugins are reloaded")
+  w.decide = { status = 403, title = "Forbidden" }
+  check((new.access({}, {})), 403)
+  check((m.access({}, {})), 403)                     -- a request that the old module still has
+  w.timers[3][3](false, arg)
+  check(#w.urls, 1)
+  check(w.contents.jwks, "{}")
+end)
+
+--
 -- The C library itself, through the plugin: contents that a fetch brings, and what is decided with them. One test: the
 -- library is initialised once in a process
 --
@@ -568,6 +585,17 @@ test("theLibrary", function()
   f(false, arg)
   ngx.var.uri = "/ngsi-ld/v1/entities/urn:ngsi-ld:Building:1"
   check(inUse(m), nil)
+
+  --
+  -- Reloaded, and what the first module had of the library collected: it is there, and decides
+  --
+  m.destroy()
+  m, f = nil, nil
+  w.timers = {}
+  collectgarbage()
+  collectgarbage()
+  os.execute("sleep 1.5")                            -- the refresh thread has its turn
+  m = started()
 
   ngx.var.uri = "/ngsi-ld/v1/entities"
   status, body = m.access({}, {})

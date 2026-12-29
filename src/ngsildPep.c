@@ -474,10 +474,14 @@ __attribute__((visibility("default"))) int ngsildPepDecide
 // -----------------------------------------------------------------------------
 //
 // ngsildPepLogInit - fdsc.so's log lines (W:, I:, E:, X:) to the process's stdout - in the APISIX container,
-// the container's log, beside nginx's; level ERR, WARN (the default), INFO, VERBOSE. 0, or -1 (corLog's)
+// the container's log, beside nginx's; level ERR, WARN (the default), INFO, VERBOSE. 0, or -1 (corLog's). Once the
+// library is initialised, its thread is logging: the level stays, as the options do
 //
 __attribute__((visibility("default"))) int ngsildPepLogInit(const char* level)
 {
+  if (initDone == true)
+    return 0;
+
   return (corLogInit("ngsild-pep", NULL, true, (level != NULL) ? level : "WARN", NULL, false, false) == 0) ? 0 : -1;
 }
 

@@ -639,6 +639,10 @@ COR_TEST(theLogLevels)
   COR_CHECK_INT(ngsildPepLogInit("ERR"), 0);
   COR_CHECK_INT(ngsildPepLogInit("VERBOSE"), 0);
   COR_CHECK_INT(ngsildPepLogInit("LOUD"), -1);
+
+  authRegisterMock = driverRegister;                 // initialised: the level stays
+  COR_CHECK_INT(init(NULL, 0), 0);
+  COR_CHECK_INT(ngsildPepLogInit("LOUD"), 0);
 }
 
 
