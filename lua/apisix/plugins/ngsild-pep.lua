@@ -94,7 +94,7 @@ function _M.check_schema(conf)
 end
 
 --
--- fetchAll - the keys (the discovery document's jwks_uri, or jwks) and the policies (every page of the PAP's
+-- fetch - the keys (the discovery document's jwks_uri, or jwks) and the policies (every page of the PAP's
 -- /policy, as one array) into the C side, as mem:jwks and mem:policies. A fetch that fails keeps what is there
 --
 local function get(url)
@@ -116,11 +116,7 @@ local function contentSet(what, name, text)
   end
 end
 
-fetchAll = function(premature, f)
-  if premature or lib == nil then
-    return
-  end
-
+local function fetch(f)
   local jwksUrl = f.jwks
   if f.discovery ~= nil then
     local d, err = get(f.discovery)
@@ -156,6 +152,25 @@ fetchAll = function(premature, f)
     end
     local text = "[" .. table.concat(pages, ",") .. "]"
     contentSet("policies", "policies", text)
+  end
+end
+
+--
+-- One fetch at a time: with a verifier or a PAP slower than the interval the next would end first, and the older set
+-- then replace the newer one
+--
+local fetching = false
+
+fetchAll = function(premature, f)
+  if premature or lib == nil or fetching then
+    return
+  end
+
+  fetching = true
+  local ok, err = pcall(fetch, f)
+  fetching = false
+  if not ok then
+    core.log.error("ngsild-pep: the fetch: ", err)
   end
 end
 
