@@ -119,7 +119,7 @@ fetchAll = function(premature, f)
   if f.discovery ~= nil then
     local d, err = get(f.discovery)
     local doc = d and core.json.decode(d)
-    if doc == nil or type(doc.jwks_uri) ~= "string" then
+    if type(doc) ~= "table" or type(doc.jwks_uri) ~= "string" then
       core.log.warn("ngsild-pep: the discovery document: ", err or "no jwks_uri")
     else
       jwksUrl = doc.jwks_uri
