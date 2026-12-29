@@ -224,11 +224,13 @@ __attribute__((visibility("default"))) int ngsildPepInit(int argc, const char** 
 
 // -----------------------------------------------------------------------------
 //
-// decode - in place: '+' a space, %XX a byte; a '%' without two hex digits after it stays, as it does in the broker
+// decode - in place: '+' a space, %XX a byte; a '%' without two hex digits after it stays, as it does in the broker.
+// false: a %00 - the string ends there for the C code that decides, and need not for the broker
 //
-static void decode(char* s)
+static bool decode(char* s)
 {
   char* to = s;
+  bool  ok = true;
 
   for (char* from = s; *from != 0; ++from)
   {
@@ -238,26 +240,30 @@ static void decode(char* s)
     {
       char hex[3] = { from[1], from[2], 0 };
 
-      *to++ = (char) strtol(hex, NULL, 16);
+      *to = (char) strtol(hex, NULL, 16);
+      if (*to == 0)
+        ok = false;
+      ++to;
       from += 2;
     }
     else
       *to++ = *from;
   }
   *to = 0;
+  return ok;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// paramsSplit - the query string as the broker gets it: name=value pairs, decoded
+// paramsSplit - the query string as the broker gets it: name=value pairs, decoded; *nulP: there is a %00 in it
 //
-static int paramsSplit(char* query, const char** keyV, const char** valueV, int max)
+static int paramsSplit(char* query, const char** keyV, const char** valueV, bool* nulP)
 {
   int n = 0;
 
-  for (char* p = query; (p != NULL) && (*p != 0) && (n < max); )
+  for (char* p = query; (p != NULL) && (*p != 0); )
   {
     char* amp = strchr(p, '&');
     if (amp != NULL)
@@ -267,8 +273,8 @@ static int paramsSplit(char* query, const char** keyV, const char** valueV, int 
     {
       char* eq = strchr(p, '=');
       if (eq != NULL) *eq = 0;
-      decode(p);
-      if (eq != NULL) decode(eq + 1);
+      if (decode(p) == false)                           *nulP = true;
+      if ((eq != NULL) && (decode(eq + 1) == false))    *nulP = true;
       keyV[n]   = p;
       valueV[n] = (eq != NULL) ? eq + 1 : "";
       n++;
@@ -330,23 +336,49 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   //
   // The query - decoded in a copy
   //
-  const char* keyV[128];
-  const char* valueV[128];
-  int         params = 0;
-  char        qbuf[8192];
-  char*       qcopy  = NULL;
+  const char*  keyBuf[128];
+  const char*  valueBuf[128];
+  const char** keyV   = keyBuf;
+  const char** valueV = valueBuf;
+  int          params = 0;
+  bool         nul    = false;
+  char         qbuf[8192];
+  void*        heap   = NULL;                         // a long query's copy, and its parameters
 
   if ((query != NULL) && (*query != 0))
   {
-    size_t len = strlen(query);
-    qcopy = (len < sizeof(qbuf)) ? qbuf : (char*) malloc(len + 1);
-    if (qcopy == NULL)
+    size_t len   = strlen(query);
+    size_t most  = 1;                                 // parameters there may be
+    char*  qcopy = qbuf;
+
+    for (const char* amp = strchr(query, '&'); amp != NULL; amp = strchr(amp + 1, '&'))
+      ++most;
+
+    if ((len >= sizeof(qbuf)) || (most > 128))
     {
-      answer.detail = "no memory for the query";
-      return verdictSet(vP, AuthUnavailable, &answer);
+      heap = malloc(2 * most * sizeof(char*) + len + 1);
+      if (heap == NULL)
+      {
+        answer.detail = "no memory for the query";
+        return verdictSet(vP, AuthUnavailable, &answer);
+      }
+      keyV   = (const char**) heap;
+      valueV = &keyV[most];
+      qcopy  = (char*) &valueV[most];
     }
+
     memcpy(qcopy, query, len + 1);
-    params = paramsSplit(qcopy, keyV, valueV, 128);
+    params = paramsSplit(qcopy, keyV, valueV, &nul);
+  }
+
+  //
+  // A body with a NUL is not JSON (RFC 8259 § 7: escaped, in a string only): none, as any other that is not JSON -
+  // the code that decides would read it as far as the NUL
+  //
+  if ((bodyP != NULL) && ((bodyLen < 0) || (memchr(bodyP, 0, bodyLen) != NULL)))
+  {
+    bodyP   = NULL;
+    bodyLen = 0;
   }
 
   reqAuthorization = authorization;
@@ -370,7 +402,12 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   void*       identity = NULL;
   AuthVerdict v        = driver.authenticate(&req, &identity, &answer);
 
-  if ((v == AuthAllow) && (driver.authorize != NULL))
+  if ((v == AuthAllow) && (nul == true))
+  {
+    v             = AuthDeny;
+    answer.detail = "a NUL (%00) in the query";
+  }
+  else if ((v == AuthAllow) && (driver.authorize != NULL))
     v = driver.authorize(&req, identity, &answer);
 
   verdictSet(vP, v, &answer);
@@ -378,8 +415,8 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   if ((identity != NULL) && (driver.release != NULL))
     driver.release(identity);
 
-  if ((qcopy != NULL) && (qcopy != qbuf))
-    free(qcopy);
+  if (heap != NULL)
+    free(heap);
 
   reqAuthorization = NULL;
   reqStrippedPath  = NULL;
