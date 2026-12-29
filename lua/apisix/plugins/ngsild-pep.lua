@@ -110,6 +110,12 @@ local function get(url)
   return res.body
 end
 
+local function contentSet(what, name, text)
+  if lib.ngsildPepContentSet(name, text, #text) ~= 0 then
+    core.log.warn("ngsild-pep: the ", what, ": not taken by the library (", #text, " bytes)")
+  end
+end
+
 fetchAll = function(premature, f)
   if premature or lib == nil then
     return
@@ -128,7 +134,7 @@ fetchAll = function(premature, f)
   if jwksUrl ~= nil then
     local b, err = get(jwksUrl)
     if b then
-      lib.ngsildPepContentSet("jwks", b, #b)
+      contentSet("keys", "jwks", b)
     else
       core.log.warn("ngsild-pep: the keys: ", err)
     end
@@ -149,7 +155,7 @@ fetchAll = function(premature, f)
       pages[#pages + 1] = b:match("^%s*%[(.*)%]%s*$")
     end
     local text = "[" .. table.concat(pages, ",") .. "]"
-    lib.ngsildPepContentSet("policies", text, #text)
+    contentSet("policies", "policies", text)
   end
 end
 
