@@ -16,11 +16,12 @@
 // blocked would stall every one of them. fdsc.so's refresh thread reads the keys and the policies from their
 // files (fdscFetchFile.c), never from the network.
 //
+#include <ctype.h>                                   // isxdigit
 #include <stdbool.h>                                 // bool
 #include <stdint.h>                                  // intptr_t
 #include <stdio.h>                                   // snprintf
-#include <stdlib.h>                                  // malloc, free
-#include <string.h>                                  // strcmp, strcasecmp, strlen, memcpy
+#include <stdlib.h>                                  // malloc, free, strtol, strtoll
+#include <string.h>                                  // strcmp, strdup, strlen, strchr, memcpy
 #include <strings.h>                                 // strcasecmp
 
 #include "corArgs/CorArg.h"                          // CorArg
@@ -223,9 +224,9 @@ __attribute__((visibility("default"))) int ngsildPepInit(int argc, const char** 
 
 // -----------------------------------------------------------------------------
 //
-// paramsSplit - the query string as the broker gets it: name=value pairs, decoded ('+' a space, %XX a byte)
+// decode - in place: '+' a space, %XX a byte; a '%' without two hex digits after it stays, as it does in the broker
 //
-static int decode(char* s)
+static void decode(char* s)
 {
   char* to = s;
 
@@ -233,21 +234,25 @@ static int decode(char* s)
   {
     if (*from == '+')
       *to++ = ' ';
-    else if ((from[0] == '%') && (from[1] != 0) && (from[2] != 0))
+    else if ((from[0] == '%') && (isxdigit((unsigned char) from[1]) != 0) && (isxdigit((unsigned char) from[2]) != 0))
     {
       char hex[3] = { from[1], from[2], 0 };
-      char* end;
-      long  v = strtol(hex, &end, 16);
-      if (*end == 0) { *to++ = (char) v; from += 2; }
-      else           *to++ = *from;
+
+      *to++ = (char) strtol(hex, NULL, 16);
+      from += 2;
     }
     else
       *to++ = *from;
   }
   *to = 0;
-  return 0;
 }
 
+
+
+// -----------------------------------------------------------------------------
+//
+// paramsSplit - the query string as the broker gets it: name=value pairs, decoded
+//
 static int paramsSplit(char* query, const char** keyV, const char** valueV, int max)
 {
   int n = 0;
