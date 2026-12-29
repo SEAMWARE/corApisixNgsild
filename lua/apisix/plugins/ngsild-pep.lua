@@ -135,22 +135,20 @@ fetchAll = function(premature, f)
   end
 
   if f.pap ~= nil then
-    local all = {}
+    local pages = {}                                 -- each page's text, without its [ ]: the policies as the PAP has them
     for page = 0, 9999 do
       local b, err = get(f.pap .. "/policy?page=" .. page .. "&pageSize=100")
       local items = b and core.json.decode(b)
-      if type(items) ~= "table" then
+      if type(items) ~= "table" or not b:find("^%s*%[") then
         core.log.warn("ngsild-pep: the policies: ", err or "not a JSON array")
         return
       end
       if #items == 0 then
         break
       end
-      for _, it in ipairs(items) do
-        all[#all + 1] = it
-      end
+      pages[#pages + 1] = b:match("^%s*%[(.*)%]%s*$")
     end
-    local text = (#all > 0) and core.json.encode(all) or "[]"    -- cjson writes an empty table as {}
+    local text = "[" .. table.concat(pages, ",") .. "]"
     lib.ngsildPepContentSet("policies", text, #text)
   end
 end
