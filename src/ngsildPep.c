@@ -16,11 +16,12 @@
 // blocked would stall every one of them. fdsc.so's refresh thread reads the keys and the policies from their
 // files (fdscFetchFile.c), never from the network.
 //
+#include <ctype.h>                                   // isxdigit
 #include <stdbool.h>                                 // bool
 #include <stdint.h>                                  // intptr_t
 #include <stdio.h>                                   // snprintf
-#include <stdlib.h>                                  // malloc, free
-#include <string.h>                                  // strcmp, strcasecmp, strlen, memcpy
+#include <stdlib.h>                                  // malloc, free, strtol, strtoll
+#include <string.h>                                  // strcmp, strdup, strlen, strchr, memcpy
 #include <strings.h>                                 // strcasecmp
 
 #include "corArgs/CorArg.h"                          // CorArg
@@ -81,19 +82,61 @@ static const char* expandAsIs(const char* term)
 
 // -----------------------------------------------------------------------------
 //
-// argSet - one of fdsc.so's options, as corArgs would set it
+// argSet - one of fdsc.so's options, as corArgs sets it: an integer is checked against the option's limits;
+// value NULL: the option's default
 //
+static bool stringsOwned = false;                    // the string options hold their default, or a copy made here
+
 static bool argSet(CorArg* aP, const char* value, char* errorBuf, int errorBufSize)
 {
-  switch (aP->type)
+  if (aP->type == CorArgString)
   {
-  case CorArgString:  *((char**) aP->valueP) = (value != NULL) ? strdup(value) : NULL; return true;
-  case CorArgInt:     *((int*)   aP->valueP) = (value != NULL) ? atoi(value) : (int) (intptr_t) aP->def; return true;
-  case CorArgBool:    *((bool*)  aP->valueP) = (value != NULL) ? true : (bool) (intptr_t) aP->def; return true;
-  default:
-    snprintf(errorBuf, errorBufSize, "%s: an option of a type the gateway does not set", aP->longName);
-    return false;
+    char** stringP = (char**) aP->valueP;
+    char*  s       = (value != NULL) ? strdup(value) : (char*) aP->def;
+
+    if ((value != NULL) && (s == NULL))
+    {
+      snprintf(errorBuf, errorBufSize, "%s: no memory for its value", aP->longName);
+      return false;
+    }
+
+    if ((stringsOwned == true) && (*stringP != NULL) && (*stringP != aP->def))
+      free(*stringP);                                // given twice, or an init before this one
+
+    *stringP = s;
+    return true;
   }
+
+  if (aP->type == CorArgInt)
+  {
+    long long  v   = (intptr_t) aP->def;
+    long long  min = (intptr_t) aP->min;
+    long long  max = (intptr_t) aP->max;
+    char*      end = NULL;
+
+    if (value != NULL)
+    {
+      v = strtoll(value, &end, 10);                  // out of a long long's range: its limit, outside the option's
+
+      if ((end == value) || (*end != 0) || (v < min) || (v > max))
+      {
+        snprintf(errorBuf, errorBufSize, "%s: '%s' is not an integer from %lld to %lld", aP->longName, value, min, max);
+        return false;
+      }
+    }
+
+    *((int*) aP->valueP) = (int) v;
+    return true;
+  }
+
+  if (aP->type == CorArgBool)
+  {
+    *((bool*) aP->valueP) = (value != NULL) ? true : (bool) (intptr_t) aP->def;
+    return true;
+  }
+
+  snprintf(errorBuf, errorBufSize, "%s: an option of a type the gateway does not set", aP->longName);
+  return false;
 }
 
 
@@ -136,11 +179,10 @@ __attribute__((visibility("default"))) int ngsildPepInit(int argc, const char** 
   //
   for (CorArg* aP = driver.args; (aP != NULL) && (aP->type != CorArgEnd); ++aP)   // CORARGS_END: type CorArgEnd, name ""
   {
-    if (aP->type == CorArgString)
-      *((char**) aP->valueP) = (char*) aP->def;
-    else if (argSet(aP, NULL, errorBuf, errorBufSize) == false)
+    if (argSet(aP, NULL, errorBuf, errorBufSize) == false)
       return -1;
   }
+  stringsOwned = true;
 
   for (int ix = 0; ix < argc; ix++)
   {
@@ -182,9 +224,9 @@ __attribute__((visibility("default"))) int ngsildPepInit(int argc, const char** 
 
 // -----------------------------------------------------------------------------
 //
-// paramsSplit - the query string as the broker gets it: name=value pairs, decoded ('+' a space, %XX a byte)
+// decode - in place: '+' a space, %XX a byte; a '%' without two hex digits after it stays, as it does in the broker
 //
-static int decode(char* s)
+static void decode(char* s)
 {
   char* to = s;
 
@@ -192,21 +234,25 @@ static int decode(char* s)
   {
     if (*from == '+')
       *to++ = ' ';
-    else if ((from[0] == '%') && (from[1] != 0) && (from[2] != 0))
+    else if ((from[0] == '%') && (isxdigit((unsigned char) from[1]) != 0) && (isxdigit((unsigned char) from[2]) != 0))
     {
       char hex[3] = { from[1], from[2], 0 };
-      char* end;
-      long  v = strtol(hex, &end, 16);
-      if (*end == 0) { *to++ = (char) v; from += 2; }
-      else           *to++ = *from;
+
+      *to++ = (char) strtol(hex, NULL, 16);
+      from += 2;
     }
     else
       *to++ = *from;
   }
   *to = 0;
-  return 0;
 }
 
+
+
+// -----------------------------------------------------------------------------
+//
+// paramsSplit - the query string as the broker gets it: name=value pairs, decoded
+//
 static int paramsSplit(char* query, const char** keyV, const char** valueV, int max)
 {
   int n = 0;

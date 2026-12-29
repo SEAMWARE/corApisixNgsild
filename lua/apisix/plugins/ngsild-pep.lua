@@ -94,7 +94,7 @@ function _M.check_schema(conf)
 end
 
 --
--- fetchAll - the keys (the discovery document's jwks_uri, or jwks) and the policies (every page of the PAP's
+-- fetch - the keys (the discovery document's jwks_uri, or jwks) and the policies (every page of the PAP's
 -- /policy, as one array) into the C side, as mem:jwks and mem:policies. A fetch that fails keeps what is there
 --
 local function get(url)
@@ -110,16 +110,18 @@ local function get(url)
   return res.body
 end
 
-fetchAll = function(premature, f)
-  if premature or lib == nil then
-    return
+local function contentSet(what, name, text)
+  if lib.ngsildPepContentSet(name, text, #text) ~= 0 then
+    core.log.warn("ngsild-pep: the ", what, ": not taken by the library (", #text, " bytes)")
   end
+end
 
+local function fetch(f)
   local jwksUrl = f.jwks
   if f.discovery ~= nil then
     local d, err = get(f.discovery)
     local doc = d and core.json.decode(d)
-    if doc == nil or type(doc.jwks_uri) ~= "string" then
+    if type(doc) ~= "table" or type(doc.jwks_uri) ~= "string" then
       core.log.warn("ngsild-pep: the discovery document: ", err or "no jwks_uri")
     else
       jwksUrl = doc.jwks_uri
@@ -128,30 +130,47 @@ fetchAll = function(premature, f)
   if jwksUrl ~= nil then
     local b, err = get(jwksUrl)
     if b then
-      lib.ngsildPepContentSet("jwks", b, #b)
+      contentSet("keys", "jwks", b)
     else
       core.log.warn("ngsild-pep: the keys: ", err)
     end
   end
 
   if f.pap ~= nil then
-    local all = {}
+    local pages = {}                                 -- each page's text, without its [ ]: the policies as the PAP has them
     for page = 0, 9999 do
       local b, err = get(f.pap .. "/policy?page=" .. page .. "&pageSize=100")
       local items = b and core.json.decode(b)
-      if type(items) ~= "table" then
+      if type(items) ~= "table" or not b:find("^%s*%[") then
         core.log.warn("ngsild-pep: the policies: ", err or "not a JSON array")
         return
       end
       if #items == 0 then
         break
       end
-      for _, it in ipairs(items) do
-        all[#all + 1] = it
-      end
+      pages[#pages + 1] = b:match("^%s*%[(.*)%]%s*$")
     end
-    local text = (#all > 0) and core.json.encode(all) or "[]"    -- cjson writes an empty table as {}
-    lib.ngsildPepContentSet("policies", text, #text)
+    local text = "[" .. table.concat(pages, ",") .. "]"
+    contentSet("policies", "policies", text)
+  end
+end
+
+--
+-- One fetch at a time: with a verifier or a PAP slower than the interval the next would end first, and the older set
+-- then replace the newer one
+--
+local fetching = false
+
+fetchAll = function(premature, f)
+  if premature or lib == nil or fetching then
+    return
+  end
+
+  fetching = true
+  local ok, err = pcall(fetch, f)
+  fetching = false
+  if not ok then
+    core.log.error("ngsild-pep: the fetch: ", err)
   end
 end
 

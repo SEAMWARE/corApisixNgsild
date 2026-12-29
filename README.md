@@ -54,6 +54,22 @@ policies from an ODRL-PAP 1.7.3, fetched by the plugin as by coraine. CI (`.gith
 both, with one coraine commit for the library's `fdsc.so` sources, the cases and the broker - its image,
 through `test/ci/coraine`.
 
+## Unit tests
+
+The two C files and the plugin have tests of their own, beside the end-to-end ones:
+
+```bash
+make test              # test/*Test.c: the library with a driver of the test's, and with coraine's fdsc.c
+make test-san          # ... under the address and undefined-behaviour sanitizers
+make test-valgrind     # ... under valgrind
+make coverage          # the lines of src/ that they run
+./build-in-docker.sh   # the library that test-lua loads
+make test-lua          # test/ngsildPepTest.lua in the APISIX image's LuaJIT, and the plugin's lines that it runs
+```
+
+They need the cor libs and coraine beside this repository, as the build does (the libs' release archives:
+`make -C ../corBase BUILD=release obj/release/libcorBase.a`, and so on), and `test-lua` needs docker.
+
 ## Limits
 
 - One set of keys and policies per gateway (per nginx worker), not per route.

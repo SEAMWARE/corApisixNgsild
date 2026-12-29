@@ -11,10 +11,11 @@
 // own (fdscFetch.c) reads a URL with corRest's HTTP client - never inside an nginx worker: a blocking read
 // there stalls every request on the worker.
 //
+#include <limits.h>                                  // LONG_MAX
 #include <pthread.h>                                 // pthread_mutex_t
 #include <stdio.h>                                   // FILE, fopen, fread, snprintf
 #include <stdlib.h>                                  // malloc, free
-#include <string.h>                                  // strncmp, strcmp, memcpy
+#include <string.h>                                  // strncmp, strcmp, strlen, memcpy
 
 #include "corAlloc/corAlloc.h"                       // corAlloc
 
@@ -40,16 +41,17 @@ static pthread_mutex_t  contentMutex = PTHREAD_MUTEX_INITIALIZER;
 
 // -----------------------------------------------------------------------------
 //
-// fdscFetchContentSet - a content by name, copied; 0, or -1 (no room, no memory)
+// fdscFetchContentSet - a content by name, copied; 0, or -1 (no name or one too long, a negative length, no room, no memory)
 //
 int fdscFetchContentSet(const char* name, const char* text, int len)
 {
-  char* copy = (char*) malloc(len + 1);
-  if ((copy == NULL) || (strlen(name) >= sizeof(contentV[0].name)))
-  {
-    free(copy);
+  if ((name[0] == 0) || (strlen(name) >= sizeof(contentV[0].name)) || (len < 0))
     return -1;
-  }
+
+  char* copy = (char*) malloc((size_t) len + 1);
+  if (copy == NULL)
+    return -1;
+
   memcpy(copy, text, len);
   copy[len] = 0;
 
@@ -69,7 +71,8 @@ int fdscFetchContentSet(const char* name, const char* text, int len)
     return -1;
   }
 
-  free(cP->text);
+  if (cP->text != NULL)
+    free(cP->text);
   snprintf(cP->name, sizeof(cP->name), "%s", name);
   cP->text = copy;
   cP->len  = len;
@@ -111,7 +114,8 @@ static char* contentGet(const char* name, CorAlloc* kaP, char* errorBuf, int err
 
 // -----------------------------------------------------------------------------
 //
-// fdscFetch - the file's content (or mem:<name>'s), NUL-terminated, in kaP; NULL with why in errorBuf
+// fdscFetch - the content of a file (a path, or file://), or of mem:<name>, NUL-terminated,
+// in kaP; NULL with why in errorBuf
 //
 char* fdscFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBufSize)
 {
@@ -124,6 +128,9 @@ char* fdscFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBufSi
     return NULL;
   }
 
+  if (strncmp(where, "file://", 7) == 0)
+    where = &where[7];
+
   FILE* fP = fopen(where, "r");
   if (fP == NULL)
   {
@@ -135,7 +142,10 @@ char* fdscFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBufSi
   long size = ftell(fP);
   fseek(fP, 0, SEEK_SET);
 
-  char* buf = (size >= 0) ? (char*) corAlloc(kaP, size + 1) : NULL;
+  //
+  // A directory opens as a file does, and its size may be LONG_MAX
+  //
+  char* buf = ((size >= 0) && (size < LONG_MAX)) ? (char*) corAlloc(kaP, size + 1) : NULL;
   if ((buf == NULL) || (fread(buf, 1, size, fP) != (size_t) size))
   {
     fclose(fP);
