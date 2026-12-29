@@ -15,7 +15,11 @@ LIBS_STATIC  := corJson corTree corAlloc corLog corBase
 ARCHIVES     := $(foreach l,$(LIBS_STATIC),$(COR_LIBS)/$(l)/obj/release/lib$(l).a)
 
 CFLAGS       := -O2 -Wall -Werror -fPIC -fvisibility=hidden -I$(COR_LIBS) -I$(CORAINE)/src/lib -I$(FDSC) -Isrc
-LDFLAGS      := -shared -Wl,--no-undefined -Wl,--exclude-libs,ALL
+#
+# nodelete: the refresh thread runs in the library for as long as the process does, whoever closes it - LuaJIT does, when
+# the module that loaded it is collected
+#
+LDFLAGS      := -shared -Wl,--no-undefined -Wl,--exclude-libs,ALL -Wl,-z,nodelete
 LDLIBS       := -lcrypto -lpthread -lm
 
 OBJDIR       := obj

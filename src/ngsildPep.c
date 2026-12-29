@@ -10,9 +10,10 @@
 // coraine's --auth fdsc does, compiled from its sources unchanged - behind two functions for LuaJIT's FFI:
 //
 //   ngsildPepInit(argc, argv, errorBuf, errorBufSize)          fdsc.so's options (--fdscJwks <file> ...)
+//   ngsildPepAuthenticate(method, path, query, authorization, strippedPath, verdictP)        before a body is read
 //   ngsildPepDecide(method, path, query, authorization, strippedPath, body, bodyLen, verdictP)
 //
-// One call is one whole decision and does no I/O: nginx runs many requests on one thread, and a call that
+// One call of ngsildPepDecide is one whole decision, and neither does no I/O: nginx runs many requests on one thread, and a call that
 // blocked would stall every one of them. fdsc.so's refresh thread reads the keys and the policies from their
 // files (fdscFetchFile.c), never from the network.
 //
@@ -224,11 +225,13 @@ __attribute__((visibility("default"))) int ngsildPepInit(int argc, const char** 
 
 // -----------------------------------------------------------------------------
 //
-// decode - in place: '+' a space, %XX a byte; a '%' without two hex digits after it stays, as it does in the broker
+// decode - in place: '+' a space, %XX a byte; a '%' without two hex digits after it stays, as it does in the broker.
+// false: a %00 - the string ends there for the C code that decides, and need not for the broker
 //
-static void decode(char* s)
+static bool decode(char* s)
 {
   char* to = s;
+  bool  ok = true;
 
   for (char* from = s; *from != 0; ++from)
   {
@@ -238,26 +241,30 @@ static void decode(char* s)
     {
       char hex[3] = { from[1], from[2], 0 };
 
-      *to++ = (char) strtol(hex, NULL, 16);
+      *to = (char) strtol(hex, NULL, 16);
+      if (*to == 0)
+        ok = false;
+      ++to;
       from += 2;
     }
     else
       *to++ = *from;
   }
   *to = 0;
+  return ok;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// paramsSplit - the query string as the broker gets it: name=value pairs, decoded
+// paramsSplit - the query string as the broker gets it: name=value pairs, decoded; *nulP: there is a %00 in it
 //
-static int paramsSplit(char* query, const char** keyV, const char** valueV, int max)
+static int paramsSplit(char* query, const char** keyV, const char** valueV, bool* nulP)
 {
   int n = 0;
 
-  for (char* p = query; (p != NULL) && (*p != 0) && (n < max); )
+  for (char* p = query; (p != NULL) && (*p != 0); )
   {
     char* amp = strchr(p, '&');
     if (amp != NULL)
@@ -267,8 +274,8 @@ static int paramsSplit(char* query, const char** keyV, const char** valueV, int 
     {
       char* eq = strchr(p, '=');
       if (eq != NULL) *eq = 0;
-      decode(p);
-      if (eq != NULL) decode(eq + 1);
+      if (decode(p) == false)                           *nulP = true;
+      if ((eq != NULL) && (decode(eq + 1) == false))    *nulP = true;
       keyV[n]   = p;
       valueV[n] = (eq != NULL) ? eq + 1 : "";
       n++;
@@ -301,13 +308,11 @@ static int verdictSet(NgsildPepVerdict* vP, AuthVerdict v, const AuthAnswer* aP)
 
 // -----------------------------------------------------------------------------
 //
-// ngsildPepDecide - may this request through: the verdict's status (0: let through)
+// requestDecide - who sent it, and, with authorize, may it: the verdict's status (0: yes)
 //
-// path: the URL path, decoded, without the query; query: the raw query string (NULL: none); body: as the
-// client sent it (NULL: none). What the broker hands fdsc.so, for a request the gateway forwards.
-//
-__attribute__((visibility("default"))) int ngsildPepDecide
+static int requestDecide
 (
+  bool               authorize,
   const char*        method,
   const char*        path,
   const char*        query,
@@ -330,23 +335,49 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   //
   // The query - decoded in a copy
   //
-  const char* keyV[128];
-  const char* valueV[128];
-  int         params = 0;
-  char        qbuf[8192];
-  char*       qcopy  = NULL;
+  const char*  keyBuf[128];
+  const char*  valueBuf[128];
+  const char** keyV   = keyBuf;
+  const char** valueV = valueBuf;
+  int          params = 0;
+  bool         nul    = false;
+  char         qbuf[8192];
+  void*        heap   = NULL;                         // a long query's copy, and its parameters
 
   if ((query != NULL) && (*query != 0))
   {
-    size_t len = strlen(query);
-    qcopy = (len < sizeof(qbuf)) ? qbuf : (char*) malloc(len + 1);
-    if (qcopy == NULL)
+    size_t len   = strlen(query);
+    size_t most  = 1;                                 // parameters there may be
+    char*  qcopy = qbuf;
+
+    for (const char* amp = strchr(query, '&'); amp != NULL; amp = strchr(amp + 1, '&'))
+      ++most;
+
+    if ((len >= sizeof(qbuf)) || (most > 128))
     {
-      answer.detail = "no memory for the query";
-      return verdictSet(vP, AuthUnavailable, &answer);
+      heap = malloc(2 * most * sizeof(char*) + len + 1);
+      if (heap == NULL)
+      {
+        answer.detail = "no memory for the query";
+        return verdictSet(vP, AuthUnavailable, &answer);
+      }
+      keyV   = (const char**) heap;
+      valueV = &keyV[most];
+      qcopy  = (char*) &valueV[most];
     }
+
     memcpy(qcopy, query, len + 1);
-    params = paramsSplit(qcopy, keyV, valueV, 128);
+    params = paramsSplit(qcopy, keyV, valueV, &nul);
+  }
+
+  //
+  // A body with a NUL is not JSON (RFC 8259 § 7: escaped, in a string only): none, as any other that is not JSON -
+  // the code that decides would read it as far as the NUL
+  //
+  if ((bodyP != NULL) && ((bodyLen < 0) || (memchr(bodyP, 0, bodyLen) != NULL)))
+  {
+    bodyP   = NULL;
+    bodyLen = 0;
   }
 
   reqAuthorization = authorization;
@@ -370,7 +401,14 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   void*       identity = NULL;
   AuthVerdict v        = driver.authenticate(&req, &identity, &answer);
 
-  if ((v == AuthAllow) && (driver.authorize != NULL))
+  if ((v == AuthAllow) && (authorize == false))
+    ;                                                // only who it is was asked
+  else if ((v == AuthAllow) && (nul == true))
+  {
+    v             = AuthDeny;
+    answer.detail = "a NUL (%00) in the query";
+  }
+  else if ((v == AuthAllow) && (driver.authorize != NULL))
     v = driver.authorize(&req, identity, &answer);
 
   verdictSet(vP, v, &answer);
@@ -378,8 +416,8 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   if ((identity != NULL) && (driver.release != NULL))
     driver.release(identity);
 
-  if ((qcopy != NULL) && (qcopy != qbuf))
-    free(qcopy);
+  if (heap != NULL)
+    free(heap);
 
   reqAuthorization = NULL;
   reqStrippedPath  = NULL;
@@ -391,11 +429,59 @@ __attribute__((visibility("default"))) int ngsildPepDecide
 
 // -----------------------------------------------------------------------------
 //
+// ngsildPepAuthenticate - who sent this request: 0, or the status it is refused with. For a request with a body, before
+// the body is read: a client without a token has nothing of his kept in memory
+//
+__attribute__((visibility("default"))) int ngsildPepAuthenticate
+(
+  const char*        method,
+  const char*        path,
+  const char*        query,
+  const char*        authorization,
+  const char*        strippedPath,
+  NgsildPepVerdict*  vP
+)
+{
+  return requestDecide(false, method, path, query, authorization, strippedPath, NULL, 0, vP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// ngsildPepDecide - may this request through: the verdict's status (0: let through)
+//
+// path: the URL path, decoded, without the query; query: the raw query string (NULL: none); body: as the
+// client sent it (NULL: none). What the broker hands fdsc.so, for a request the gateway forwards.
+//
+__attribute__((visibility("default"))) int ngsildPepDecide
+(
+  const char*        method,
+  const char*        path,
+  const char*        query,
+  const char*        authorization,
+  const char*        strippedPath,
+  const char*        bodyP,
+  int                bodyLen,
+  NgsildPepVerdict*  vP
+)
+{
+  return requestDecide(true, method, path, query, authorization, strippedPath, bodyP, bodyLen, vP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // ngsildPepLogInit - fdsc.so's log lines (W:, I:, E:, X:) to the process's stdout - in the APISIX container,
-// the container's log, beside nginx's; level ERR, WARN (the default), INFO, VERBOSE. 0, or -1 (corLog's)
+// the container's log, beside nginx's; level ERR, WARN (the default), INFO, VERBOSE. 0, or -1 (corLog's). Once the
+// library is initialised, its thread is logging: the level stays, as the options do
 //
 __attribute__((visibility("default"))) int ngsildPepLogInit(const char* level)
 {
+  if (initDone == true)
+    return 0;
+
   return (corLogInit("ngsild-pep", NULL, true, (level != NULL) ? level : "WARN", NULL, false, false) == 0) ? 0 : -1;
 }
 

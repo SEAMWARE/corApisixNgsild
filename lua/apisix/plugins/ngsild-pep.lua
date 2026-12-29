@@ -13,6 +13,8 @@
 --       args: [ "--fdscJwks", "/opts/ngsild/jwks.json", "--fdscPolicies", "/opts/ngsild/policies.json",
 --               "--fdscIssuer", "http://verifier:3000", "--fdscOrganization", "did:web:provider" ]
 --
+--       max_body_size: 10485760                          (bytes: a longer body is a 413; default 2147483647)
+--
 -- args are fdsc.so's own options (doc/authorization.md § 3.1 in coraine); the keys and the policies are files
 -- - nothing below the FFI line does network I/O - or fetched by the plugin, in Lua (cosockets, which do not
 -- block nginx), and read by fdsc.so as mem:jwks / mem:policies:
@@ -26,8 +28,8 @@
 -- (--fdscIssuer is then required: fdsc.so reads no discovery document of its own). A route enables it with
 -- "ngsild-pep": {}.
 --
--- Per request: the method, the path, the query string, Authorization, x-stripped-path, the body - one FFI call
--- - and either the request goes on, or the answer is the broker's own: 401 / 403 / 503 with a ProblemDetails
+-- Per request: the method, the path, the query string, Authorization, x-stripped-path, the body - one FFI call,
+-- and one before it for a request with a body, which is read only once its sender is known - and either the request goes on, or the answer is the broker's own: 401 / 403 / 503 with a ProblemDetails
 -- (type about:blank) and, for a 401, WWW-Authenticate.
 --
 -- Copyright 2026 Seamware
@@ -40,6 +42,11 @@ local http   = require("resty.http")
 
 local plugin_name = "ngsild-pep"
 
+--
+-- Declared once in a worker: APISIX loads the plugin again when its plugins are reloaded, and LuaJIT refuses a struct
+-- declared twice - without the plugin, every request would go through undecided
+--
+if not pcall(ffi.typeof, "NgsildPepVerdict") then
 ffi.cdef[[
 typedef struct NgsildPepVerdict
 {
@@ -50,11 +57,14 @@ typedef struct NgsildPepVerdict
 } NgsildPepVerdict;
 
 int ngsildPepInit(int argc, const char** argv, char* errorBuf, int errorBufSize);
+int ngsildPepAuthenticate(const char* method, const char* path, const char* query, const char* authorization,
+                          const char* strippedPath, NgsildPepVerdict* vP);
 int ngsildPepDecide(const char* method, const char* path, const char* query, const char* authorization,
                     const char* strippedPath, const char* body, int bodyLen, NgsildPepVerdict* vP);
 int ngsildPepContentSet(const char* name, const char* text, int len);
 int ngsildPepLogInit(const char* level);
 ]]
+end
 
 local schema = { type = "object", properties = {} }
 
@@ -63,6 +73,7 @@ local attr_schema = {
   properties = {
     lib  = { type = "string" },
     args = { type = "array", items = { type = "string" } },
+    max_body_size = { type = "integer", minimum = 1, maximum = 2147483647, default = 2147483647 },
     log_level = { type = "string", enum = { "ERR", "WARN", "INFO", "VERBOSE" }, default = "WARN" },
     fetch = {
       type       = "object",
@@ -88,6 +99,8 @@ local lib                                            -- the C library, once per 
 local verdict                                        -- one result struct per worker, reused: no allocation per request
 local initError                                      -- why it could not start - every request is then a 503
 local fetchAll                                       -- below
+local maxBodySize                                    -- bytes: max_body_size
+local stopped = false                                -- APISIX has unloaded this module: its timers fetch no more
 
 function _M.check_schema(conf)
   return core.schema.check(schema, conf)
@@ -162,7 +175,7 @@ end
 local fetching = false
 
 fetchAll = function(premature, f)
-  if premature or lib == nil or fetching then
+  if premature or stopped or lib == nil or fetching then
     return
   end
 
@@ -175,7 +188,8 @@ fetchAll = function(premature, f)
 end
 
 --
--- init - in each worker (and again on a reload: the C side keeps its first set, it says so and goes on)
+-- init - in each worker, and again in a new module when APISIX reloads its plugins: the C side, which is the worker's,
+-- keeps the options it has, and goes on
 --
 function _M.init()
   if lib ~= nil then
@@ -207,19 +221,44 @@ function _M.init()
 
   local errBuf = ffi.new("char[512]")
   if l.ngsildPepInit(#attr.args, argv, errBuf, 512) ~= 0 then
-    initError = "ngsild-pep: " .. ffi.string(errBuf)
-    core.log.error(initError)
-    return
+    local why = ffi.string(errBuf)
+    if why ~= "already initialised" then
+      initError = "ngsild-pep: " .. why
+      core.log.error(initError)
+      return
+    end
+    core.log.warn("ngsild-pep: the plugins are reloaded: the args stay those the worker started with")
   end
 
-  lib     = l
-  verdict = ffi.new("NgsildPepVerdict")
+  lib         = l
+  maxBodySize = attr.max_body_size or 2147483647
+  verdict     = ffi.new("NgsildPepVerdict")
 
   if attr.fetch ~= nil then
     ngx.timer.at(0, fetchAll, attr.fetch)
     ngx.timer.every(attr.fetch.interval or 30, fetchAll, attr.fetch)
   end
   core.log.info("ngsild-pep: fdsc.so's decision in the gateway - ", table.concat(attr.args, " "))
+end
+
+--
+-- destroy - APISIX unloads the module: a reload, whose new module has timers of its own, or the worker's end
+--
+function _M.destroy()
+  stopped = true
+end
+
+--
+-- refuse - the answer to a request that is not let through: the verdict's
+--
+local function refuse(status)
+  local title  = ffi.string(verdict.title)
+  local detail = ffi.string(verdict.detail)
+  if status == 401 then
+    core.response.set_header("WWW-Authenticate", ffi.string(verdict.wwwAuthenticate))
+  end
+
+  return status, { type = "about:blank", title = title, status = status, detail = (detail ~= "") and detail or title }
 end
 
 --
@@ -233,24 +272,33 @@ function _M.access(conf, ctx)
 
   local method = ngx.req.get_method()
   local body   = nil
+  local status
 
   if method ~= "GET" and method ~= "HEAD" and method ~= "DELETE" then
-    body = core.request.get_body()                   -- read from the temp file when nginx buffered it there
+    status = lib.ngsildPepAuthenticate(method, ngx.var.uri, ngx.var.args, ngx.var.http_authorization,
+                                       ngx.var.http_x_stripped_path, verdict)
+    if status ~= 0 then
+      return refuse(status)
+    end
+
+    local err
+    body, err = core.request.get_body(maxBodySize, ctx)       -- read from the temp file when nginx buffered it there
+    if body == nil and err ~= nil then                        -- there is one, and it cannot decide: not let through
+      core.log.warn("ngsild-pep: the body: ", err)
+      if tostring(err):find("greater than the maximum size", 1, true) then
+        return 413, { type = "about:blank", title = "Content Too Large", status = 413, detail = err }
+      end
+      return 503, { type = "about:blank", title = "Service Unavailable", status = 503, detail = "the request's body cannot be read" }
+    end
   end
 
-  local status = lib.ngsildPepDecide(method, ngx.var.uri, ngx.var.args, ngx.var.http_authorization,
-                                     ngx.var.http_x_stripped_path, body, body and #body or 0, verdict)
+  status = lib.ngsildPepDecide(method, ngx.var.uri, ngx.var.args, ngx.var.http_authorization,
+                               ngx.var.http_x_stripped_path, body, body and #body or 0, verdict)
   if status == 0 then
     return
   end
 
-  local title  = ffi.string(verdict.title)
-  local detail = ffi.string(verdict.detail)
-  if status == 401 then
-    core.response.set_header("WWW-Authenticate", ffi.string(verdict.wwwAuthenticate))
-  end
-
-  return status, { type = "about:blank", title = title, status = status, detail = (detail ~= "") and detail or title }
+  return refuse(status)
 end
 
 return _M

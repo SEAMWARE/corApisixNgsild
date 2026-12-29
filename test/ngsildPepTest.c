@@ -35,6 +35,8 @@ typedef struct NgsildPepVerdict
 } NgsildPepVerdict;
 
 extern int ngsildPepInit(int argc, const char** argv, char* errorBuf, int errorBufSize);
+extern int ngsildPepAuthenticate(const char* method, const char* path, const char* query, const char* authorization,
+                                 const char* strippedPath, NgsildPepVerdict* vP);
 extern int ngsildPepDecide(const char* method, const char* path, const char* query, const char* authorization,
                            const char* strippedPath, const char* body, int bodyLen, NgsildPepVerdict* vP);
 extern int ngsildPepContentSet(const char* name, const char* text, int len);
@@ -437,6 +439,73 @@ COR_TEST(aLongQuery)
 
 
 
+// -----------------------------------------------------------------------------
+//
+// As many parameters as there are: the last one decides as the first
+//
+COR_TEST(manyParameters)
+{
+  static const int nV[] = { 127, 128, 129, 1000 };
+  char             query[8000];
+
+  authRegisterMock = driverRegister;
+  COR_CHECK_INT(init(NULL, 0), 0);
+
+  for (int ix = 0; ix < 4; ix++)
+  {
+    int used = 0;
+
+    for (int n = 1; n < nV[ix]; n++)
+      used += snprintf(&query[used], sizeof(query) - used, "a=%d&", n % 10);
+    snprintf(&query[used], sizeof(query) - used, "type=B");
+
+    COR_CHECK_INT(decide(query), 0);
+    COR_CHECK_INT(seen.params, nV[ix]);
+    COR_CHECK_STR(&seen.query[strlen(seen.query) - 7], "type=B;");
+  }
+
+  mallocMock = mallocNone;
+  COR_CHECK_INT(decide(query), 503);
+  COR_CHECK_STR(verdict.detail, "no memory for the query");
+}
+
+
+
+COR_TEST(aNulInTheQuery)
+{
+  static const char* v[] = { "type=A%00,B", "type%00x=A", "type=%00", "a=1&b%00" };
+
+  authRegisterMock = driverRegister;
+  COR_CHECK_INT(init(NULL, 0), 0);
+
+  for (int ix = 0; ix < 4; ix++)
+  {
+    authenticated = AuthAllow;
+    COR_CHECK_INT(decide(v[ix]), 403);
+    COR_CHECK_STR(verdict.detail, "a NUL (%00) in the query");
+    COR_CHECK_INT(authorizeCalls, 0);
+    authenticated = AuthUnauthenticated;             // who it is comes first
+    COR_CHECK_INT(decide(v[ix]), 401);
+  }
+}
+
+
+
+COR_TEST(aNulInTheBody)
+{
+  authRegisterMock = driverRegister;
+  COR_CHECK_INT(init(NULL, 0), 0);
+  COR_CHECK_INT(ngsildPepDecide("POST", "/", NULL, NULL, NULL, "{\"type\":\"A\"}\0{\"type\":\"B\"}", 25, &verdict), 0);
+  COR_CHECK_STR(seen.body, "");
+  COR_CHECK_INT(seen.bodyLen, 0);
+  COR_CHECK_INT(ngsildPepDecide("POST", "/", NULL, NULL, NULL, "{}", 2, &verdict), 0);    // the NUL after it is not of it
+  COR_CHECK_STR(seen.body, "{}");
+  COR_CHECK_INT(ngsildPepDecide("POST", "/", NULL, NULL, NULL, "{}", -5, &verdict), 0);
+  COR_CHECK_INT(seen.bodyLen, 0);
+}
+
+
+
 COR_TEST(theVerdicts)
 {
   static const struct { AuthVerdict verdict; int status; const char* title; const char* wwwAuthenticate; } v[] =
@@ -538,12 +607,42 @@ COR_TEST(aDriverThatOnlyAuthenticates)
 
 
 
+// -----------------------------------------------------------------------------
+//
+// Who it is, alone: the policies are not asked, and what authenticate answers is the answer
+//
+COR_TEST(authenticateAlone)
+{
+  authRegisterMock = driverRegister;
+  COR_CHECK_INT(ngsildPepAuthenticate("POST", "/a", "b=c", "Bearer t", NULL, &verdict), 503);
+  COR_CHECK_INT(init(NULL, 0), 0);
+
+  identity   = &verdict;
+  authorized = AuthDeny;
+  COR_CHECK_INT(ngsildPepAuthenticate("POST", "/a", "b=%00", "Bearer t", NULL, &verdict), 0);
+  COR_CHECK_INT(authorizeCalls, 0);
+  COR_CHECK_INT(releaseCalls, 1);
+  COR_CHECK_STR(seen.method, "POST");
+  COR_CHECK_STR(seen.authorization, "Bearer t");
+  COR_CHECK_STR(seen.body, "");
+
+  authenticated = AuthUnauthenticated;
+  COR_CHECK_INT(ngsildPepAuthenticate("POST", "/a", NULL, NULL, NULL, &verdict), 401);
+  COR_CHECK_STR(verdict.wwwAuthenticate, "Bearer");
+}
+
+
+
 COR_TEST(theLogLevels)
 {
   COR_CHECK_INT(ngsildPepLogInit(NULL), 0);
   COR_CHECK_INT(ngsildPepLogInit("ERR"), 0);
   COR_CHECK_INT(ngsildPepLogInit("VERBOSE"), 0);
   COR_CHECK_INT(ngsildPepLogInit("LOUD"), -1);
+
+  authRegisterMock = driverRegister;                 // initialised: the level stays
+  COR_CHECK_INT(init(NULL, 0), 0);
+  COR_CHECK_INT(ngsildPepLogInit("LOUD"), 0);
 }
 
 
@@ -659,6 +758,14 @@ COR_TEST(tokensAndPolicies)
   COR_CHECK_INT(request("POST", "/ngsi-ld/v1/entities", NULL, bearer, "{\"id\":\"urn:b1\",\"type\":\"Sensor\"}"), 403);
   COR_CHECK_INT(request("POST", "/ngsi-ld/v1/entities", NULL, bearer, NULL), 403);
   COR_CHECK_INT(request("DELETE", BUILDING, NULL, bearer, NULL), 403);
+
+  char query[2000] = "type=Building";
+  for (int ix = 0; ix < 127; ix++)
+    strcat(query, "&limit=1");
+  COR_CHECK_INT(request("GET",  "/ngsi-ld/v1/entities", query, bearer, NULL), 0);
+  strcat(query, "&type=Lorry");
+  COR_CHECK_INT(request("GET",  "/ngsi-ld/v1/entities", query, bearer, NULL), 403);
+  COR_CHECK_INT(request("GET",  "/ngsi-ld/v1/entities", "type=Building%00,Lorry", bearer, NULL), 403);
 
   COR_CHECK_INT(request("GET", BUILDING, NULL, NULL, NULL), 401);
   COR_CHECK_STR(verdict.title, "Unauthorized");

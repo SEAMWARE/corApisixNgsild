@@ -56,13 +56,9 @@ end
 local w
 
 --
--- LuaJIT's FFI, with the library that the test gives
+-- The FFI is LuaJIT's, but for the library: each test loads the plugin again, as APISIX does when it reloads its plugins
 --
-local declared = false
-local ffiOnce  = setmetatable({
-  cdef = function(text) if not declared then declared = true; realFfi.cdef(text) end end,
-  load = function(path) return w.load(path) end,
-}, { __index = realFfi })
+local ffiFake = setmetatable({ load = function(path) return w.load(path) end }, { __index = realFfi })
 
 local function log(level)
   return function(...)
@@ -76,7 +72,7 @@ local core = {
   json     = { decode = function(s) return cjson.decode(s) end, encode = cjson.encode },
   log      = { warn = log("warn"), error = log("error"), info = log("info") },
   schema   = { check = function(schema, conf) return jsonschema.generate_validator(schema)(conf) end },
-  request  = { get_body = function() w.bodyReads = w.bodyReads + 1; return w.body end },
+  request  = { get_body = function(max) w.bodyReads = w.bodyReads + 1; w.maxBody = max; return w.body, w.bodyError end },
   response = { set_header = function(name, value) w.headers[name] = value end },
 }
 
@@ -130,6 +126,12 @@ local function fakeLib()
       w.contents[name] = text
       return w.contentRc or 0
     end,
+    ngsildPepAuthenticate = function(method, path, query, authorization, strippedPath, v)
+      w.authenticated = { method = method, path = path, query = query, authorization = authorization, strippedPath = strippedPath }
+      realFfi.copy(v.title, "Unauthorized")
+      realFfi.copy(v.wwwAuthenticate, "Bearer")
+      return w.authenticate
+    end,
     ngsildPepDecide = function(method, path, query, authorization, strippedPath, body, bodyLen, v)
       w.decided = { method = method, path = path, query = query, authorization = authorization, strippedPath = strippedPath,
                     body = body, bodyLen = bodyLen }
@@ -144,7 +146,7 @@ end
 local function world()
   w = {
     log = {}, headers = {}, urls = {}, web = {}, timers = {}, contents = {}, bodyReads = 0,
-    method = "GET", decide = { status = 0 }, load = fakeLib,
+    method = "GET", decide = { status = 0 }, authenticate = 0, load = fakeLib,
     attr = { ["ngsild-pep"] = { lib = "/opts/lib.so", args = { "--fdscJwks", "/k.json" } } },
   }
   ngx.var = { uri = "/ngsi-ld/v1/entities" }
@@ -156,7 +158,7 @@ end
 local chunk = assert(loadfile(PLUGIN))
 
 local function plugin()
-  package.loaded["ffi"] = ffiOnce
+  package.loaded["ffi"] = ffiFake
   local m = chunk()
   package.loaded["ffi"] = realFfi
   return m
@@ -282,6 +284,58 @@ test("theBodyIsReadWhereThereIsOne", function()
     check(w.decided.bodyLen, 0)
   end
   check(w.bodyReads, 4)
+end)
+
+--
+-- A body is read once its sender is known
+--
+test("noBodyIsReadForAStranger", function()
+  local m = started()
+  w.method, w.body, w.authenticate = "POST", "{}", 401
+  ngx.var = { uri = "/ngsi-ld/v1/entities", args = "a=b", http_authorization = "Bearer t", http_x_stripped_path = "/e" }
+  local status, body = m.access({}, {})
+  check(status, 401)
+  check(body.title, "Unauthorized")
+  check(body.detail, "Unauthorized")
+  check(w.headers["WWW-Authenticate"], "Bearer")
+  check(w.bodyReads, 0)
+  check(w.decided, nil)
+  local a = w.authenticated
+  check(table.concat({ a.method, a.path, a.query, a.authorization, a.strippedPath }, " "), "POST /ngsi-ld/v1/entities a=b Bearer t /e")
+end)
+
+--
+-- A body that is there and cannot be had is not no body
+--
+test("theBodyCannotBeRead", function()
+  local m = started()
+  w.method, w.bodyError = "POST", "/tmp/0001: Too many open files"
+  local status, body = m.access({}, {})
+  check(status, 503)
+  check(body.title, "Service Unavailable")
+  check(body.detail, "the request's body cannot be read")
+  checkFind(w.log[2], "warn: ngsild-pep: the body: /tmp/0001: Too many open files")
+  check(w.decided, nil)
+end)
+
+test("theBodyIsTooLarge", function()
+  w.attr["ngsild-pep"].max_body_size = 10
+  local m = started()
+  w.method, w.bodyError = "POST", "request size 11 is greater than the maximum size 10 allowed"
+  local status, body = m.access({}, {})
+  check(w.maxBody, 10)
+  check(status, 413)
+  check(body.status, 413)
+  check(body.title, "Content Too Large")
+  check(w.decided, nil)
+end)
+
+test("theBodysSizeByDefault", function()
+  local m = started()
+  w.method = "POST"
+  m.access({}, {})
+  check(w.maxBody, 2147483647)                       -- its length is an int for the library
+  check((w.decided or {}).body, nil)
 end)
 
 test("a401", function()
@@ -487,6 +541,27 @@ local function inUse(m)
 end
 
 --
+-- APISIX reloads its plugins: destroy, and the module anew - on a library that is initialised
+--
+test("aReload", function()
+  local web = { ["http://v/jwks"] = "{}" }
+  local f, arg, m = fetching({ jwks = "http://v/jwks" }, web)
+  m.destroy()
+  f(false, arg)
+  check(#w.urls, 0)
+
+  w.initError = "already initialised"
+  local new = started()
+  checkFind(w.log[2], "warn: ngsild-pep: the plugins are reloaded")
+  w.decide = { status = 403, title = "Forbidden" }
+  check((new.access({}, {})), 403)
+  check((m.access({}, {})), 403)                     -- a request that the old module still has
+  w.timers[3][3](false, arg)
+  check(#w.urls, 1)
+  check(w.contents.jwks, "{}")
+end)
+
+--
 -- The C library itself, through the plugin: contents that a fetch brings, and what is decided with them. One test: the
 -- library is initialised once in a process
 --
@@ -510,6 +585,17 @@ test("theLibrary", function()
   f(false, arg)
   ngx.var.uri = "/ngsi-ld/v1/entities/urn:ngsi-ld:Building:1"
   check(inUse(m), nil)
+
+  --
+  -- Reloaded, and what the first module had of the library collected: it is there, and decides
+  --
+  m.destroy()
+  m, f = nil, nil
+  w.timers = {}
+  collectgarbage()
+  collectgarbage()
+  os.execute("sleep 1.5")                            -- the refresh thread has its turn
+  m = started()
 
   ngx.var.uri = "/ngsi-ld/v1/entities"
   status, body = m.access({}, {})
