@@ -111,7 +111,8 @@ static char* contentGet(const char* name, CorAlloc* kaP, char* errorBuf, int err
 
 // -----------------------------------------------------------------------------
 //
-// fdscFetch - the file's content (or mem:<name>'s), NUL-terminated, in kaP; NULL with why in errorBuf
+// fdscFetch - the content of a file (a path, or file://), or of mem:<name>, NUL-terminated,
+// in kaP; NULL with why in errorBuf
 //
 char* fdscFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBufSize)
 {
@@ -123,6 +124,9 @@ char* fdscFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBufSi
     snprintf(errorBuf, errorBufSize, "'%s': a URL - in the gateway: a file, or mem:<name> (the plugin's fetch)", where);
     return NULL;
   }
+
+  if (strncmp(where, "file://", 7) == 0)
+    where = &where[7];
 
   FILE* fP = fopen(where, "r");
   if (fP == NULL)
