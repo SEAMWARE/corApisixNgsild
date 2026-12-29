@@ -35,6 +35,8 @@ typedef struct NgsildPepVerdict
 } NgsildPepVerdict;
 
 extern int ngsildPepInit(int argc, const char** argv, char* errorBuf, int errorBufSize);
+extern int ngsildPepAuthenticate(const char* method, const char* path, const char* query, const char* authorization,
+                                 const char* strippedPath, NgsildPepVerdict* vP);
 extern int ngsildPepDecide(const char* method, const char* path, const char* query, const char* authorization,
                            const char* strippedPath, const char* body, int bodyLen, NgsildPepVerdict* vP);
 extern int ngsildPepContentSet(const char* name, const char* text, int len);
@@ -601,6 +603,32 @@ COR_TEST(aDriverThatOnlyAuthenticates)
   COR_CHECK_INT(decide(NULL), 401);
   COR_CHECK_INT(authorizeCalls, 0);
   COR_CHECK_INT(releaseCalls, 0);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// Who it is, alone: the policies are not asked, and what authenticate answers is the answer
+//
+COR_TEST(authenticateAlone)
+{
+  authRegisterMock = driverRegister;
+  COR_CHECK_INT(ngsildPepAuthenticate("POST", "/a", "b=c", "Bearer t", NULL, &verdict), 503);
+  COR_CHECK_INT(init(NULL, 0), 0);
+
+  identity   = &verdict;
+  authorized = AuthDeny;
+  COR_CHECK_INT(ngsildPepAuthenticate("POST", "/a", "b=%00", "Bearer t", NULL, &verdict), 0);
+  COR_CHECK_INT(authorizeCalls, 0);
+  COR_CHECK_INT(releaseCalls, 1);
+  COR_CHECK_STR(seen.method, "POST");
+  COR_CHECK_STR(seen.authorization, "Bearer t");
+  COR_CHECK_STR(seen.body, "");
+
+  authenticated = AuthUnauthenticated;
+  COR_CHECK_INT(ngsildPepAuthenticate("POST", "/a", NULL, NULL, NULL, &verdict), 401);
+  COR_CHECK_STR(verdict.wwwAuthenticate, "Bearer");
 }
 
 

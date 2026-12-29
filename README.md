@@ -45,6 +45,9 @@ and read by fdsc.so as `mem:jwks` / `mem:policies`:
 it decides on each entity a request reads or writes - its stored types, attributes and tenant - which the
 broker has and a gateway does not. That is coraine's `--auth fdsc --fdscNgsild`, in the broker.
 
+`max_body_size` (bytes, default 2147483647): a request with a longer body is a 413. A body is read, into the worker's
+memory, only once the token has been checked.
+
 ## Tested
 
 `test/sameAsFdsc.sh [--pap]` sends coraine's `test/fdscDiff` cases to APISIX with this plugin in front of a

@@ -76,7 +76,7 @@ local core = {
   json     = { decode = function(s) return cjson.decode(s) end, encode = cjson.encode },
   log      = { warn = log("warn"), error = log("error"), info = log("info") },
   schema   = { check = function(schema, conf) return jsonschema.generate_validator(schema)(conf) end },
-  request  = { get_body = function() w.bodyReads = w.bodyReads + 1; return w.body end },
+  request  = { get_body = function(max) w.bodyReads = w.bodyReads + 1; w.maxBody = max; return w.body, w.bodyError end },
   response = { set_header = function(name, value) w.headers[name] = value end },
 }
 
@@ -130,6 +130,12 @@ local function fakeLib()
       w.contents[name] = text
       return w.contentRc or 0
     end,
+    ngsildPepAuthenticate = function(method, path, query, authorization, strippedPath, v)
+      w.authenticated = { method = method, path = path, query = query, authorization = authorization, strippedPath = strippedPath }
+      realFfi.copy(v.title, "Unauthorized")
+      realFfi.copy(v.wwwAuthenticate, "Bearer")
+      return w.authenticate
+    end,
     ngsildPepDecide = function(method, path, query, authorization, strippedPath, body, bodyLen, v)
       w.decided = { method = method, path = path, query = query, authorization = authorization, strippedPath = strippedPath,
                     body = body, bodyLen = bodyLen }
@@ -144,7 +150,7 @@ end
 local function world()
   w = {
     log = {}, headers = {}, urls = {}, web = {}, timers = {}, contents = {}, bodyReads = 0,
-    method = "GET", decide = { status = 0 }, load = fakeLib,
+    method = "GET", decide = { status = 0 }, authenticate = 0, load = fakeLib,
     attr = { ["ngsild-pep"] = { lib = "/opts/lib.so", args = { "--fdscJwks", "/k.json" } } },
   }
   ngx.var = { uri = "/ngsi-ld/v1/entities" }
@@ -282,6 +288,58 @@ test("theBodyIsReadWhereThereIsOne", function()
     check(w.decided.bodyLen, 0)
   end
   check(w.bodyReads, 4)
+end)
+
+--
+-- A body is read once its sender is known
+--
+test("noBodyIsReadForAStranger", function()
+  local m = started()
+  w.method, w.body, w.authenticate = "POST", "{}", 401
+  ngx.var = { uri = "/ngsi-ld/v1/entities", args = "a=b", http_authorization = "Bearer t", http_x_stripped_path = "/e" }
+  local status, body = m.access({}, {})
+  check(status, 401)
+  check(body.title, "Unauthorized")
+  check(body.detail, "Unauthorized")
+  check(w.headers["WWW-Authenticate"], "Bearer")
+  check(w.bodyReads, 0)
+  check(w.decided, nil)
+  local a = w.authenticated
+  check(table.concat({ a.method, a.path, a.query, a.authorization, a.strippedPath }, " "), "POST /ngsi-ld/v1/entities a=b Bearer t /e")
+end)
+
+--
+-- A body that is there and cannot be had is not no body
+--
+test("theBodyCannotBeRead", function()
+  local m = started()
+  w.method, w.bodyError = "POST", "/tmp/0001: Too many open files"
+  local status, body = m.access({}, {})
+  check(status, 503)
+  check(body.title, "Service Unavailable")
+  check(body.detail, "the request's body cannot be read")
+  checkFind(w.log[2], "warn: ngsild-pep: the body: /tmp/0001: Too many open files")
+  check(w.decided, nil)
+end)
+
+test("theBodyIsTooLarge", function()
+  w.attr["ngsild-pep"].max_body_size = 10
+  local m = started()
+  w.method, w.bodyError = "POST", "request size 11 is greater than the maximum size 10 allowed"
+  local status, body = m.access({}, {})
+  check(w.maxBody, 10)
+  check(status, 413)
+  check(body.status, 413)
+  check(body.title, "Content Too Large")
+  check(w.decided, nil)
+end)
+
+test("theBodysSizeByDefault", function()
+  local m = started()
+  w.method = "POST"
+  m.access({}, {})
+  check(w.maxBody, 2147483647)                       -- its length is an int for the library
+  check((w.decided or {}).body, nil)
 end)
 
 test("a401", function()

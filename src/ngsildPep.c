@@ -10,9 +10,10 @@
 // coraine's --auth fdsc does, compiled from its sources unchanged - behind two functions for LuaJIT's FFI:
 //
 //   ngsildPepInit(argc, argv, errorBuf, errorBufSize)          fdsc.so's options (--fdscJwks <file> ...)
+//   ngsildPepAuthenticate(method, path, query, authorization, strippedPath, verdictP)        before a body is read
 //   ngsildPepDecide(method, path, query, authorization, strippedPath, body, bodyLen, verdictP)
 //
-// One call is one whole decision and does no I/O: nginx runs many requests on one thread, and a call that
+// One call of ngsildPepDecide is one whole decision, and neither does no I/O: nginx runs many requests on one thread, and a call that
 // blocked would stall every one of them. fdsc.so's refresh thread reads the keys and the policies from their
 // files (fdscFetchFile.c), never from the network.
 //
@@ -307,13 +308,11 @@ static int verdictSet(NgsildPepVerdict* vP, AuthVerdict v, const AuthAnswer* aP)
 
 // -----------------------------------------------------------------------------
 //
-// ngsildPepDecide - may this request through: the verdict's status (0: let through)
+// requestDecide - who sent it, and, with authorize, may it: the verdict's status (0: yes)
 //
-// path: the URL path, decoded, without the query; query: the raw query string (NULL: none); body: as the
-// client sent it (NULL: none). What the broker hands fdsc.so, for a request the gateway forwards.
-//
-__attribute__((visibility("default"))) int ngsildPepDecide
+static int requestDecide
 (
+  bool               authorize,
   const char*        method,
   const char*        path,
   const char*        query,
@@ -402,7 +401,9 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   void*       identity = NULL;
   AuthVerdict v        = driver.authenticate(&req, &identity, &answer);
 
-  if ((v == AuthAllow) && (nul == true))
+  if ((v == AuthAllow) && (authorize == false))
+    ;                                                // only who it is was asked
+  else if ((v == AuthAllow) && (nul == true))
   {
     v             = AuthDeny;
     answer.detail = "a NUL (%00) in the query";
@@ -422,6 +423,50 @@ __attribute__((visibility("default"))) int ngsildPepDecide
   reqStrippedPath  = NULL;
   reqBody          = NULL;
   return vP->status;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// ngsildPepAuthenticate - who sent this request: 0, or the status it is refused with. For a request with a body, before
+// the body is read: a client without a token has nothing of his kept in memory
+//
+__attribute__((visibility("default"))) int ngsildPepAuthenticate
+(
+  const char*        method,
+  const char*        path,
+  const char*        query,
+  const char*        authorization,
+  const char*        strippedPath,
+  NgsildPepVerdict*  vP
+)
+{
+  return requestDecide(false, method, path, query, authorization, strippedPath, NULL, 0, vP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// ngsildPepDecide - may this request through: the verdict's status (0: let through)
+//
+// path: the URL path, decoded, without the query; query: the raw query string (NULL: none); body: as the
+// client sent it (NULL: none). What the broker hands fdsc.so, for a request the gateway forwards.
+//
+__attribute__((visibility("default"))) int ngsildPepDecide
+(
+  const char*        method,
+  const char*        path,
+  const char*        query,
+  const char*        authorization,
+  const char*        strippedPath,
+  const char*        bodyP,
+  int                bodyLen,
+  NgsildPepVerdict*  vP
+)
+{
+  return requestDecide(true, method, path, query, authorization, strippedPath, bodyP, bodyLen, vP);
 }
 
 
