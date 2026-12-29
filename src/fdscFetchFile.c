@@ -15,7 +15,7 @@
 #include <pthread.h>                                 // pthread_mutex_t
 #include <stdio.h>                                   // FILE, fopen, fread, snprintf
 #include <stdlib.h>                                  // malloc, free
-#include <string.h>                                  // strncmp, strcmp, memcpy
+#include <string.h>                                  // strncmp, strcmp, strlen, memcpy
 
 #include "corAlloc/corAlloc.h"                       // corAlloc
 
@@ -41,16 +41,17 @@ static pthread_mutex_t  contentMutex = PTHREAD_MUTEX_INITIALIZER;
 
 // -----------------------------------------------------------------------------
 //
-// fdscFetchContentSet - a content by name, copied; 0, or -1 (no room, no memory)
+// fdscFetchContentSet - a content by name, copied; 0, or -1 (no name or one too long, a negative length, no room, no memory)
 //
 int fdscFetchContentSet(const char* name, const char* text, int len)
 {
-  char* copy = (char*) malloc(len + 1);
-  if ((copy == NULL) || (strlen(name) >= sizeof(contentV[0].name)))
-  {
-    free(copy);
+  if ((name[0] == 0) || (strlen(name) >= sizeof(contentV[0].name)) || (len < 0))
     return -1;
-  }
+
+  char* copy = (char*) malloc((size_t) len + 1);
+  if (copy == NULL)
+    return -1;
+
   memcpy(copy, text, len);
   copy[len] = 0;
 
@@ -70,7 +71,8 @@ int fdscFetchContentSet(const char* name, const char* text, int len)
     return -1;
   }
 
-  free(cP->text);
+  if (cP->text != NULL)
+    free(cP->text);
   snprintf(cP->name, sizeof(cP->name), "%s", name);
   cP->text = copy;
   cP->len  = len;
