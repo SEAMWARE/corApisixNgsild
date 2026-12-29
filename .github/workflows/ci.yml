@@ -63,3 +63,67 @@ jobs:
       - name: Same as fdsc.so - keys and policies fetched (verifier, ODRL-PAP)
         working-directory: stack/corApisixNgsild
         run: ./test/sameAsFdsc.sh --pap
+
+  #
+  # The unit tests of this repository's own files (make test, test-lua; README, "Unit tests") - against the same
+  # coraine commit, on x86-64 and ARM; the plugin's, in the APISIX image, on x86-64
+  #
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: stack/corApisixNgsild
+    steps:
+      - name: Check out this plugin
+        uses: actions/checkout@v4
+        with:
+          path: stack/corApisixNgsild
+
+      - name: Check out coraine at the image's commit
+        uses: actions/checkout@v4
+        with:
+          repository: SEAMWARE/coraine
+          ref: ${{ env.CORAINE_REF }}
+          path: stack/coraine
+
+      - name: The cor libs
+        working-directory: stack
+        run: |
+          for r in corJson corTree corAlloc corLog corBase corArgs corNgsild; do
+            git clone -q --depth 1 https://github.com/SEAMWARE-cor/$r.git $r
+          done
+          for l in corJson corTree corAlloc corLog corBase; do make -s -j4 -C $l BUILD=release obj/release/lib$l.a; done
+
+      - name: valgrind
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind libssl-dev
+
+      - name: Unit tests
+        run: make -j4 test
+
+      - name: Unit tests - address and undefined-behaviour sanitizers
+        run: make -j4 test-san
+
+      - name: Unit tests - valgrind
+        run: make -j4 test-valgrind
+
+      - name: Coverage
+        run: |
+          make -s -j4 coverage > coverage.txt
+          { echo '```'; cat coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cat coverage.txt
+
+      - name: The plugin's tests, in the APISIX image
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          ./build-in-docker.sh
+          make -s test-lua > lua.txt || { cat lua.txt; exit 1; }
+          cat lua.txt
+          { echo '```'; tail -1 lua.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
