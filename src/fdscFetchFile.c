@@ -11,6 +11,7 @@
 // own (fdscFetch.c) reads a URL with corRest's HTTP client - never inside an nginx worker: a blocking read
 // there stalls every request on the worker.
 //
+#include <limits.h>                                  // LONG_MAX
 #include <pthread.h>                                 // pthread_mutex_t
 #include <stdio.h>                                   // FILE, fopen, fread, snprintf
 #include <stdlib.h>                                  // malloc, free
@@ -139,7 +140,10 @@ char* fdscFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBufSi
   long size = ftell(fP);
   fseek(fP, 0, SEEK_SET);
 
-  char* buf = (size >= 0) ? (char*) corAlloc(kaP, size + 1) : NULL;
+  //
+  // A directory opens as a file does, and its size may be LONG_MAX
+  //
+  char* buf = ((size >= 0) && (size < LONG_MAX)) ? (char*) corAlloc(kaP, size + 1) : NULL;
   if ((buf == NULL) || (fread(buf, 1, size, fP) != (size_t) size))
   {
     fclose(fP);
